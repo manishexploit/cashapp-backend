@@ -1,0 +1,667 @@
+import hmac
+import json
+import os
+import re
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Optional
+from urllib.parse import parse_qs, unquote, urlparse
+from bs4 import BeautifulSoup
+
+from admin_ui import ADMIN_DASHBOARD_HTML
+from backend_store import get_admin_secret, get_store, load_dotenv
+
+load_dotenv()
+
+try:
+    from curl_cffi import requests as http_client
+    USE_CURL_CFFI = True
+except ImportError:
+    import requests as http_client
+    USE_CURL_CFFI = False
+
+# Thread-local keep-alive HTTP session + 5-minute in-memory TTL cache for snappy lookups
+_THREAD_LOCAL = threading.local()
+_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_CACHE_LOCK = threading.Lock()
+_CACHE_TTL_SECONDS = 300.0
+
+# Strict allowlist for Cash App $cashtags (blocks path traversal / URL injection)
+_CASHTAG_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
+_CRED_URL_RE = re.compile(r"(https?://)[^@\s/]+@", re.IGNORECASE)
+
+# Thread-safe sliding-window rate limiter per client IP
+_RATE_LOCK = threading.Lock()
+_RATE_BUCKETS: dict[str, list[float]] = {}
+
+
+def _sanitize_error(exc: Any) -> str:
+    """Strip any embedded proxy credentials or secrets before returning error text."""
+    msg = str(exc) or "Internal server error"
+    msg = _CRED_URL_RE.sub(r"\1***:***@", msg)
+    return msg[:300]
+
+
+def _check_rate_limit(bucket_key: str, max_requests: int, window_seconds: float = 60.0) -> bool:
+    now = time.monotonic()
+    cutoff = now - window_seconds
+    with _RATE_LOCK:
+        hits = [t for t in _RATE_BUCKETS.get(bucket_key, []) if t > cutoff]
+        if len(hits) >= max_requests:
+            _RATE_BUCKETS[bucket_key] = hits
+            return False
+        hits.append(now)
+        _RATE_BUCKETS[bucket_key] = hits
+        return True
+
+
+def _get_session():
+    sess = getattr(_THREAD_LOCAL, "session", None)
+    if sess is None:
+        sess = http_client.Session(impersonate="chrome") if USE_CURL_CFFI else http_client.Session()
+        _THREAD_LOCAL.session = sess
+    return sess
+
+def _load_proxy() -> Optional[str]:
+    """CASHAPP_PROXY wins (empty means no proxy); otherwise use the private proxy.txt."""
+    if "CASHAPP_PROXY" in os.environ:
+        return os.environ["CASHAPP_PROXY"].strip() or None
+    try:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "proxy.txt")
+        with open(path, encoding="utf-8-sig") as f:
+            return f.read().strip() or None
+    except FileNotFoundError:
+        return None
+
+
+DEFAULT_PROXY = _load_proxy()
+
+
+def lookup_cashtag(username: str, proxy: Optional[str] = DEFAULT_PROXY) -> dict[str, Any]:
+    """
+    Look up a public Cash App $cashtag profile.
+    Extracts display name, cashtag, profile picture URL, and embedded profile JSON.
+    """
+    clean_tag = username.strip().lstrip("$")
+    if not clean_tag or not _CASHTAG_RE.match(clean_tag):
+        raise ValueError("Invalid cashtag format.")
+
+    cache_key = clean_tag.lower()
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
+            return cached[1]
+
+    url = f"https://cash.app/${clean_tag}"
+    proxies = {"http": proxy, "https": proxy} if proxy else None
+
+    headers = {
+        "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "accept-language": "en-US,en;q=0.9",
+    }
+
+    resp = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        session = _get_session()
+        try:
+            if USE_CURL_CFFI:
+                # Let impersonate="chrome" supply matching User-Agent & sec-ch-ua headers
+                resp = session.get(
+                    url,
+                    headers=headers,
+                    proxies=proxies,
+                    timeout=7,
+                )
+            else:
+                req_headers = dict(headers)
+                req_headers["user-agent"] = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/131.0.0.0 Safari/537.36"
+                )
+                resp = session.get(
+                    url,
+                    headers=req_headers,
+                    proxies=proxies,
+                    timeout=7,
+                )
+            if resp.status_code in (403, 429, 502, 503, 504) and attempt < 2:
+                _THREAD_LOCAL.session = None
+                continue
+            break
+        except Exception as exc:
+            last_exc = exc
+            _THREAD_LOCAL.session = None
+            if attempt == 2:
+                raise
+    if resp is None:
+        raise RuntimeError(f"Lookup request failed: {last_exc}")
+
+    if resp.status_code == 404:
+        not_found = {"exists": False, "cashtag": f"${clean_tag}", "url": url}
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = (time.monotonic(), not_found)
+        return not_found
+
+    if resp.status_code in (403, 429):
+        cf_mitigated = resp.headers.get("cf-mitigated", "")
+        raise RuntimeError(
+            f"Blocked (HTTP {resp.status_code}, cf-mitigated={cf_mitigated!r}). "
+            "Try another US proxy from your Webshare list or wait before retrying."
+        )
+
+    resp.raise_for_status()
+    html_text = resp.text
+
+    # Fast-path: detect Cloudflare challenge & extract embedded profile JSON via direct regex (~0.2ms vs BeautifulSoup ~150ms)
+    head_sample = html_text[:4096].lower()
+    if "<title>just a moment" in head_sample or "<title>attention required" in head_sample:
+        raise RuntimeError(
+            "Cloudflare challenge page returned. Try another proxy IP."
+        )
+
+    embedded_profile = _extract_embedded_profile_fast(html_text)
+    if embedded_profile:
+        display_name = embedded_profile.get("display_name") or embedded_profile.get("name")
+        formatted_cashtag = embedded_profile.get("formatted_cashtag") or f"${clean_tag}"
+        avatar = embedded_profile.get("avatar")
+        if not isinstance(avatar, dict):
+            avatar = {}
+        candidates = (avatar.get("image_url"), avatar.get("url"), embedded_profile.get("image_url"))
+        pfp_url = next((c for c in candidates if isinstance(c, str) and c), None)
+        result = {
+            "exists": True,
+            "cashtag": formatted_cashtag,
+            "display_name": display_name,
+            "pfp_url": pfp_url,
+            "description": None,
+            "url": url,
+            "raw_profile": embedded_profile,
+        }
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = (time.monotonic(), result)
+        return result
+
+    soup = BeautifulSoup(html_text, "html.parser")
+
+    # Detect Cloudflare JS/Turnstile challenge served with HTTP 200
+    page_title = soup.title.string.strip() if soup.title and soup.title.string else ""
+    if "just a moment" in page_title.lower() or "attention required" in page_title.lower():
+        raise RuntimeError(
+            f"Cloudflare challenge page returned ({page_title!r}). "
+            "Try another proxy IP or use Playwright."
+        )
+
+    def get_meta(prop: str) -> Optional[str]:
+        tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
+        return tag.get("content").strip() if tag and tag.get("content") else None
+
+    og_title = get_meta("og:title")
+    og_image = get_meta("og:image") or get_meta("twitter:image")
+    og_description = get_meta("og:description") or get_meta("description")
+
+    embedded_profile = _extract_embedded_profile(soup)
+
+    display_name = None
+    pfp_url = og_image
+    formatted_cashtag = f"${clean_tag}"
+
+    if embedded_profile:
+        display_name = embedded_profile.get("display_name") or embedded_profile.get("name")
+        formatted_cashtag = embedded_profile.get("formatted_cashtag") or formatted_cashtag
+        avatar = embedded_profile.get("avatar")
+        if not isinstance(avatar, dict):
+            avatar = {}
+        candidates = (avatar.get("image_url"), avatar.get("url"), embedded_profile.get("image_url"))
+        pfp_url = next((c for c in candidates if isinstance(c, str) and c), pfp_url)
+
+    # Cash App serves generic page metadata when a cashtag doesn't resolve
+    exact_tag = re.compile(rf"(?<![\w$])\${re.escape(clean_tag)}(?!\w)", re.IGNORECASE)
+    exists = bool(
+        embedded_profile
+        or exact_tag.search(og_title or "")
+        or exact_tag.search(og_description or "")
+    )
+
+    if not exists:
+        pfp_url = None
+    elif not display_name:
+        display_name = og_title
+
+    result = {
+        "exists": exists,
+        "cashtag": formatted_cashtag,
+        "display_name": display_name,
+        "pfp_url": pfp_url,
+        "description": og_description,
+        "url": url,
+        "raw_profile": embedded_profile,
+    }
+    with _CACHE_LOCK:
+        _CACHE[cache_key] = (time.monotonic(), result)
+    return result
+
+
+_FAST_PROFILE_PATTERNS = [
+    (re.compile(r"\bvar\s+profile\s*=\s*(?=\{)"), True),
+    (re.compile(r"window\.cashtagProfile\s*=\s*(?=\{)"), False),
+    (re.compile(r'"profile"\s*:\s*(?=\{)'), True),
+]
+
+
+def _extract_embedded_profile_fast(html_text: str) -> Optional[dict[str, Any]]:
+    """Zero-DOM regex scan for embedded Cash App profile JSON (~0.2ms)."""
+    decoder = json.JSONDecoder()
+    for pattern, needs_cashtag in _FAST_PROFILE_PATTERNS:
+        for match in pattern.finditer(html_text):
+            try:
+                profile, _ = decoder.raw_decode(html_text, match.end())
+            except json.JSONDecodeError:
+                continue
+            if isinstance(profile, dict) and (not needs_cashtag or "formatted_cashtag" in profile):
+                return profile
+    return None
+
+
+def _extract_embedded_profile(soup: BeautifulSoup) -> Optional[dict[str, Any]]:
+    """Scan inline scripts for embedded Cash App profile JSON."""
+    patterns = [
+        (re.compile(r"\bvar\s+profile\s*=\s*(?=\{)"), True),
+        (re.compile(r"window\.cashtagProfile\s*=\s*(?=\{)"), False),
+        (re.compile(r'"profile"\s*:\s*(?=\{)'), True),
+    ]
+    decoder = json.JSONDecoder()
+    for script in soup.find_all("script"):
+        text = script.string or ""
+        if not text:
+            continue
+        for pattern, needs_cashtag in patterns:
+            for match in pattern.finditer(text):
+                try:
+                    profile, _ = decoder.raw_decode(text, match.end())
+                except json.JSONDecodeError:
+                    continue
+                if profile and (not needs_cashtag or "formatted_cashtag" in profile):
+                    return profile
+    return None
+
+
+def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
+    """Run the HTTP JSON API for Access Key Auth, Admin Management, and $Cashtag Lookup."""
+    store = get_store()
+
+    class LookupHandler(BaseHTTPRequestHandler):
+        def _client_ip(self) -> str:
+            return (self.client_address[0] if self.client_address else "unknown")
+
+        def _write_safe(self, body: bytes) -> None:
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload).encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header("Access-Control-Allow-Origin", "*")
+                self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+                self.send_header(
+                    "Access-Control-Allow-Headers",
+                    "Content-Type, Authorization, X-Admin-Secret, X-Access-Key",
+                )
+                self.end_headers()
+                self._write_safe(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _send_html(self, status: int, html: str) -> None:
+            body = html.encode("utf-8")
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.end_headers()
+                self._write_safe(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _read_json_body(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                return {}
+            if length > 256 * 1024:
+                raise ValueError("Request body too large.")
+            raw = self.rfile.read(length).decode("utf-8")
+            if not raw.strip():
+                return {}
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object.")
+            return data
+
+        def _require_admin(self) -> bool:
+            ip = self._client_ip()
+            if not _check_rate_limit(f"admin_fail:{ip}", max_requests=20, window_seconds=60.0):
+                self._send_json(429, {"error": "Too many admin requests. Please wait a minute."})
+                return False
+            expected = get_admin_secret()
+            provided = (self.headers.get("X-Admin-Secret") or "").strip()
+            if not provided:
+                auth_hdr = (self.headers.get("Authorization") or "").strip()
+                if auth_hdr.lower().startswith("bearer "):
+                    provided = auth_hdr[7:].strip()
+            if not provided or not hmac.compare_digest(provided, expected):
+                self._send_json(401, {"error": "Unauthorized: invalid admin secret."})
+                return False
+            return True
+
+        def do_OPTIONS(self) -> None:
+            self._send_json(200, {"ok": True})
+
+        def do_GET(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/health":
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "curl_cffi": USE_CURL_CFFI,
+                        "proxy_configured": bool(_load_proxy()),
+                        "storage_backend": store.backend_name,
+                    },
+                )
+                return
+
+            if path in ("/admin", "/admin/"):
+                self._send_html(200, ADMIN_DASHBOARD_HTML)
+                return
+
+            if path == "/api/admin/keys":
+                if not self._require_admin():
+                    return
+                try:
+                    self._send_json(200, {"keys": store.list_keys(), "backend": store.backend_name})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/admin/history":
+                if not self._require_admin():
+                    return
+                try:
+                    params = parse_qs(parsed.query)
+                    limit = min(500, max(1, int((params.get("limit") or ["100"])[0])))
+                    self._send_json(200, {"history": store.list_history(limit=limit)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/search":
+                params = parse_qs(parsed.query)
+                q = (params.get("q") or params.get("tag") or [""])[0].strip()
+                if not q:
+                    self._send_json(200, {"results": []})
+                    return
+
+                clean_q = q.lstrip("$@").strip()
+                results: list[dict[str, Any]] = []
+                seen_tags: set[str] = set()
+
+                def _add(item: Optional[dict[str, Any]]) -> None:
+                    if not item or not item.get("exists"):
+                        return
+                    tag_key = str(item.get("cashtag") or "").lstrip("$").lower()
+                    if not tag_key or tag_key in seen_tags:
+                        return
+                    seen_tags.add(tag_key)
+                    results.append(item)
+
+                # 1. Instant matching profiles from in-memory cache (0ms)
+                q_lower = clean_q.lower()
+                now_m = time.monotonic()
+                with _CACHE_LOCK:
+                    for ck, (ts, item) in list(_CACHE.items()):
+                        if (now_m - ts) >= _CACHE_TTL_SECONDS or not item.get("exists"):
+                            continue
+                        dn = str(item.get("display_name") or "").lower()
+                        if q_lower in ck or q_lower in dn:
+                            _add(item)
+
+                # 2. Exact live lookup for clean_q if valid cashtag format and not already found
+                if _CASHTAG_RE.match(clean_q) and q_lower not in seen_tags:
+                    try:
+                        exact = lookup_cashtag(clean_q, proxy=_load_proxy())
+                        if exact.get("exists"):
+                            # Put exact match first
+                            tag_key = str(exact.get("cashtag") or "").lstrip("$").lower()
+                            if tag_key and tag_key not in seen_tags:
+                                seen_tags.add(tag_key)
+                                results.insert(0, exact)
+                            threading.Thread(
+                                target=store.upsert_profile,
+                                args=(clean_q, exact),
+                                daemon=True,
+                            ).start()
+                    except Exception:
+                        pass
+
+                # 3. Also pull relevant cached profiles from Supabase/SQLite (by name or cashtag)
+                if len(results) < 8:
+                    for row in store.search_profiles(clean_q, limit=8):
+                        _add(row)
+
+                # Rank exact cashtag match first, then prefix matches
+                results.sort(
+                    key=lambda r: (
+                        0 if str(r.get("cashtag") or "").lstrip("$").lower() == q_lower else
+                        1 if str(r.get("cashtag") or "").lstrip("$").lower().startswith(q_lower) else
+                        2 if str(r.get("display_name") or "").lower().startswith(q_lower) else 3
+                    )
+                )
+                self._send_json(200, {"results": results[:10]})
+                return
+
+            if path == "/lookup":
+                params = parse_qs(parsed.query)
+                tag = (params.get("tag") or params.get("q") or [""])[0].strip()
+                if not tag:
+                    self._send_json(400, {"error": "Missing query parameter 'tag'"})
+                    return
+
+                clean_tag = tag.lstrip("$").strip()
+                if not _CASHTAG_RE.match(clean_tag):
+                    self._send_json(400, {"exists": False, "error": "Invalid cashtag format."})
+                    return
+                raw_key = (self.headers.get("X-Access-Key") or "").strip() or None
+
+                try:
+                    # 1. Instant 0ms in-memory cache hit (avoids blocking on Supabase round-trips)
+                    cache_key = clean_tag.lower()
+                    with _CACHE_LOCK:
+                        mem_hit = _CACHE.get(cache_key)
+                        mem_result = mem_hit[1] if mem_hit and (time.monotonic() - mem_hit[0]) < _CACHE_TTL_SECONDS else None
+
+                    if mem_result is not None:
+                        result = mem_result
+                        source = "cache"
+                    else:
+                        # 2. Fast live lookup (reload proxy dynamically); persist to Supabase asynchronously
+                        result = lookup_cashtag(tag, proxy=_load_proxy())
+                        source = "live"
+
+                    def _log_async(r=result, src=source, rk=raw_key, ct=clean_tag):
+                        try:
+                            if src == "live":
+                                store.upsert_profile(ct, r)
+                            ak_id = store.resolve_key_id(rk) if rk else None
+                            store.record_lookup(
+                                access_key_id=ak_id,
+                                cashtag=r.get("cashtag") or f"${ct}",
+                                found=bool(r.get("exists")),
+                                display_name=r.get("display_name"),
+                                avatar_url=r.get("pfp_url"),
+                                source=src,
+                            )
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_log_async, daemon=True).start()
+                    self._send_json(200, result)
+                except Exception as exc:
+                    self._send_json(502, {"exists": False, "error": _sanitize_error(exc)})
+                return
+
+            self._send_json(
+                404,
+                {"error": "Not found. Available: /health, /admin, /lookup?tag=$username, /api/auth/verify, /api/admin/*"},
+            )
+
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/auth/verify":
+                if not _check_rate_limit(f"verify:{self._client_ip()}", max_requests=25, window_seconds=60.0):
+                    self._send_json(
+                        429,
+                        {"valid": False, "status": "error", "message": "Too many attempts. Please wait a minute and try again."},
+                    )
+                    return
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(400, {"valid": False, "status": "invalid", "message": _sanitize_error(exc)})
+                    return
+
+                raw_key = str(body.get("accessKey") or body.get("key") or "").strip()
+                device_id = str(body.get("deviceId") or "").strip() or None
+                try:
+                    res = store.verify_key(raw_key, device_id=device_id)
+                    http_status = 200 if res.get("valid") else 401
+                    self._send_json(http_status, res)
+                except Exception as exc:
+                    self._send_json(
+                        500,
+                        {"valid": False, "status": "error", "message": f"Verification error: {_sanitize_error(exc)}"},
+                    )
+                return
+
+            if path == "/api/admin/keys":
+                if not self._require_admin():
+                    return
+                try:
+                    body = self._read_json_body()
+                    created = store.create_key(
+                        label=str(body.get("label") or ""),
+                        owner_name=str(body.get("ownerName") or ""),
+                        owner_contact=str(body.get("ownerContact") or ""),
+                        expires_in_days=body.get("expiresInDays"),
+                        expires_at=body.get("expiresAt"),
+                        max_devices=int(body.get("maxDevices") or 1),
+                        custom_key=body.get("customKey"),
+                    )
+                    self._send_json(201, created)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def do_PATCH(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            prefix = "/api/admin/keys/"
+            if path.startswith(prefix) and len(path) > len(prefix):
+                if not self._require_admin():
+                    return
+                key_id = unquote(path[len(prefix):]).strip("/")
+                try:
+                    body = self._read_json_body()
+                    updated = store.update_key(key_id, body)
+                    if not updated:
+                        self._send_json(404, {"error": "Access key not found."})
+                        return
+                    self._send_json(200, {"record": updated})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            prefix = "/api/admin/keys/"
+            if path.startswith(prefix) and len(path) > len(prefix):
+                if not self._require_admin():
+                    return
+                key_id = unquote(path[len(prefix):]).strip("/")
+                try:
+                    deleted = store.delete_key(key_id)
+                    if not deleted:
+                        self._send_json(404, {"error": "Access key not found."})
+                        return
+                    self._send_json(200, {"deleted": True, "id": key_id})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+            self._send_json(404, {"error": "Not found"})
+
+        def log_message(self, format: str, *args: Any) -> None:
+            sys.stdout.write(f"[cashtag_lookup] {format % args}\n")
+            sys.stdout.flush()
+
+    server = ThreadingHTTPServer((host, port), LookupHandler)
+    print(
+        f"Cashtag lookup & Access Key server listening on http://{host}:{port} "
+        f"(storage={store.backend_name}, proxy={'set' if _load_proxy() else 'none'}, admin=http://127.0.0.1:{port}/admin)"
+    )
+    sys.stdout.flush()
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    if "--serve" in sys.argv:
+        port = int(os.environ.get("PORT") or os.environ.get("CASHTAG_LOOKUP_PORT") or "8787")
+        for idx, arg in enumerate(sys.argv):
+            if arg == "--port" and idx + 1 < len(sys.argv):
+                port = int(sys.argv[idx + 1])
+        serve(port=port)
+    elif "--create-key" in sys.argv:
+        store = get_store()
+        label = "CLI Key"
+        days = None
+        for idx, arg in enumerate(sys.argv):
+            if arg == "--label" and idx + 1 < len(sys.argv):
+                label = sys.argv[idx + 1]
+            if arg == "--days" and idx + 1 < len(sys.argv):
+                days = float(sys.argv[idx + 1])
+        res = store.create_key(label=label, expires_in_days=days)
+        print(json.dumps(res, indent=2))
+    else:
+        tag = sys.argv[1] if len(sys.argv) > 1 else input("Enter Cash App username (e.g. $username): ")
+        try:
+            result = lookup_cashtag(tag, proxy=_load_proxy())
+            print(json.dumps(result, indent=2))
+        except Exception as exc:
+            print(f"Lookup failed: {exc}")
