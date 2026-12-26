@@ -23,11 +23,48 @@ except ImportError:
     import requests as http_client
     USE_CURL_CFFI = False
 
-# Thread-local keep-alive HTTP session + 5-minute in-memory TTL cache for snappy lookups
+# Thread-local keep-alive HTTP session + in-memory TTL cache + live admin runtime controls
 _THREAD_LOCAL = threading.local()
 _CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
 _CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SECONDS = 300.0
+_SERVER_START_TIME = time.time()
+
+_RUNTIME_LOCK = threading.Lock()
+_RUNTIME_SETTINGS: dict[str, Any] = {
+    "proxy_override": None,      # str to override env/proxy.txt, "" to disable proxy, None to use env/proxy.txt
+    "cache_ttl_seconds": 300,
+    "related_search_enabled": True,
+}
+
+_ERROR_LOCK = threading.Lock()
+_ERROR_LOG: list[dict[str, Any]] = []
+
+
+def _record_error(endpoint: str, target: str, exc: Any) -> str:
+    clean_msg = _sanitize_error(exc)
+    entry = {
+        "time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "endpoint": endpoint,
+        "target": target[:80],
+        "error": clean_msg,
+    }
+    with _ERROR_LOCK:
+        _ERROR_LOG.insert(0, entry)
+        if len(_ERROR_LOG) > 60:
+            del _ERROR_LOG[60:]
+    return clean_msg
+
+
+def _get_cache_ttl() -> float:
+    with _RUNTIME_LOCK:
+        return float(_RUNTIME_SETTINGS.get("cache_ttl_seconds") or 300)
+
+
+def _mask_proxy(proxy_url: Optional[str]) -> str:
+    if not proxy_url:
+        return "None (Direct)"
+    return _CRED_URL_RE.sub(r"\1***:***@", proxy_url)
 
 # Strict allowlist for Cash App $cashtags (blocks path traversal / URL injection)
 _CASHTAG_RE = re.compile(r"^[A-Za-z0-9_]{1,25}$")
@@ -66,7 +103,11 @@ def _get_session():
     return sess
 
 def _load_proxy() -> Optional[str]:
-    """CASHAPP_PROXY wins (empty means no proxy); otherwise use the private proxy.txt."""
+    """Admin runtime override wins; else CASHAPP_PROXY env; else local proxy.txt."""
+    with _RUNTIME_LOCK:
+        override = _RUNTIME_SETTINGS.get("proxy_override")
+    if override is not None:
+        return str(override).strip() or None
     if "CASHAPP_PROXY" in os.environ:
         return os.environ["CASHAPP_PROXY"].strip() or None
     try:
@@ -379,13 +420,69 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
             path = parsed.path
 
             if path == "/health":
+                cur_proxy = _load_proxy()
+                with _CACHE_LOCK:
+                    cache_total = len(_CACHE)
+                    cache_found = sum(1 for _, (_, item) in _CACHE.items() if item.get("exists"))
+                with _ERROR_LOCK:
+                    err_count = len(_ERROR_LOG)
+                with _RUNTIME_LOCK:
+                    ttl_sec = int(_RUNTIME_SETTINGS.get("cache_ttl_seconds") or 300)
+                    rel_enabled = bool(_RUNTIME_SETTINGS.get("related_search_enabled", True))
+                    has_override = _RUNTIME_SETTINGS.get("proxy_override") is not None
                 self._send_json(
                     200,
                     {
                         "ok": True,
                         "curl_cffi": USE_CURL_CFFI,
-                        "proxy_configured": bool(_load_proxy()),
+                        "proxy_configured": bool(cur_proxy),
+                        "proxy_masked": _mask_proxy(cur_proxy),
+                        "proxy_overridden": has_override,
                         "storage_backend": store.backend_name,
+                        "cache_total": cache_total,
+                        "cache_found": cache_found,
+                        "cache_ttl_seconds": ttl_sec,
+                        "related_search_enabled": rel_enabled,
+                        "error_count": err_count,
+                        "uptime_seconds": int(time.time() - _SERVER_START_TIME),
+                    },
+                )
+                return
+
+            if path == "/api/admin/profiles":
+                if not self._require_admin():
+                    return
+                try:
+                    params = parse_qs(parsed.query)
+                    q = (params.get("q") or [""])[0]
+                    limit = int((params.get("limit") or ["60"])[0])
+                    self._send_json(200, {"profiles": store.list_profiles(query=q, limit=limit)})
+                except Exception as exc:
+                    self._send_json(500, {"error": _record_error("/api/admin/profiles", "", exc)})
+                return
+
+            if path == "/api/admin/errors":
+                if not self._require_admin():
+                    return
+                with _ERROR_LOCK:
+                    errs = list(_ERROR_LOG)
+                self._send_json(200, {"errors": errs})
+                return
+
+            if path == "/api/admin/settings":
+                if not self._require_admin():
+                    return
+                cur_proxy = _load_proxy()
+                with _RUNTIME_LOCK:
+                    snap = dict(_RUNTIME_SETTINGS)
+                self._send_json(
+                    200,
+                    {
+                        "proxyMasked": _mask_proxy(cur_proxy),
+                        "proxyConfigured": bool(cur_proxy),
+                        "proxyOverridden": snap.get("proxy_override") is not None,
+                        "cacheTtlSeconds": int(snap.get("cache_ttl_seconds") or 300),
+                        "relatedSearchEnabled": bool(snap.get("related_search_enabled", True)),
                     },
                 )
                 return
@@ -447,10 +544,12 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
 
                 # 2. Build fast parallel candidates: exact tag + high-hit related variants + Supabase cache
                 proxy_val = _load_proxy()
+                with _RUNTIME_LOCK:
+                    related_on = bool(_RUNTIME_SETTINGS.get("related_search_enabled", True))
                 live_candidates: list[str] = []
                 if _CASHTAG_RE.match(clean_q):
                     raw_variants = [clean_q]
-                    if len(clean_q) >= 2:
+                    if related_on and len(clean_q) >= 2:
                         suffixes = ("1", "2", "3", "7", "01", "99", "23", "x")
                         for suf in suffixes:
                             cand = f"{clean_q}{suf}"
@@ -582,7 +681,8 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                     threading.Thread(target=_log_async, daemon=True).start()
                     self._send_json(200, result)
                 except Exception as exc:
-                    self._send_json(502, {"exists": False, "error": _sanitize_error(exc)})
+                    err_msg = _record_error("/lookup", clean_tag, exc)
+                    self._send_json(502, {"exists": False, "error": err_msg})
                 return
 
             self._send_json(
@@ -641,6 +741,173 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            if path == "/api/admin/test-lookup":
+                if not self._require_admin():
+                    return
+                try:
+                    body = self._read_json_body()
+                    raw_tag = str(body.get("tag") or "").strip().lstrip("$@")
+                    force_live = bool(body.get("forceLive", True))
+                    if not _CASHTAG_RE.match(raw_tag):
+                        self._send_json(400, {"error": "Invalid cashtag format."})
+                        return
+                    if force_live:
+                        with _CACHE_LOCK:
+                            _CACHE.pop(raw_tag.lower(), None)
+                    t0 = time.monotonic()
+                    res = lookup_cashtag(raw_tag, proxy=_load_proxy())
+                    elapsed_ms = int((time.monotonic() - t0) * 1000)
+                    if res.get("exists"):
+                        store.upsert_profile(raw_tag, res)
+                    self._send_json(200, {"result": res, "elapsedMs": elapsed_ms, "forceLive": force_live})
+                except Exception as exc:
+                    err_msg = _record_error("/api/admin/test-lookup", "", exc)
+                    self._send_json(502, {"error": err_msg})
+                return
+
+            if path == "/api/admin/profiles":
+                if not self._require_admin():
+                    return
+                try:
+                    body = self._read_json_body()
+                    raw_tag = str(body.get("cashtag") or "").strip().lstrip("$@")
+                    if not _CASHTAG_RE.match(raw_tag):
+                        self._send_json(400, {"error": "Invalid cashtag (letters, numbers, underscore only)."})
+                        return
+                    display_name = str(body.get("displayName") or "").strip() or f"${raw_tag}"
+                    pfp_url = str(body.get("pfpUrl") or "").strip() or None
+                    accent = str(body.get("accentColor") or "#00E013").strip() or "#00E013"
+                    is_verified = bool(body.get("isVerified", False))
+                    is_business = bool(body.get("isBusiness", False))
+                    formatted_tag = f"${raw_tag}"
+                    initial = (display_name.lstrip("$")[:1] or "C").upper()
+                    result_obj = {
+                        "exists": True,
+                        "cashtag": formatted_tag,
+                        "display_name": display_name,
+                        "pfp_url": pfp_url,
+                        "description": None,
+                        "url": f"https://cash.app/{formatted_tag}",
+                        "raw_profile": {
+                            "display_name": display_name,
+                            "formatted_cashtag": formatted_tag,
+                            "is_verified_account": is_verified,
+                            "rate_plan": "BUSINESS" if is_business else "PERSONAL",
+                            "avatar": {
+                                "image_url": pfp_url,
+                                "initial": initial,
+                                "accent_color": accent,
+                            },
+                        },
+                    }
+                    store.upsert_profile(raw_tag, result_obj)
+                    with _CACHE_LOCK:
+                        _CACHE[raw_tag.lower()] = (time.monotonic(), result_obj)
+                    self._send_json(200, {"saved": True, "profile": result_obj})
+                except Exception as exc:
+                    self._send_json(500, {"error": _record_error("/api/admin/profiles", "", exc)})
+                return
+
+            if path == "/api/admin/cache/clear":
+                if not self._require_admin():
+                    return
+                try:
+                    body = self._read_json_body()
+                    mode = str(body.get("mode") or "all").lower()
+                    with _CACHE_LOCK:
+                        before = len(_CACHE)
+                        if mode == "negative":
+                            for k in [ck for ck, (_, item) in _CACHE.items() if not item.get("exists")]:
+                                _CACHE.pop(k, None)
+                        else:
+                            _CACHE.clear()
+                        after = len(_CACHE)
+                    self._send_json(200, {"cleared": before - after, "remaining": after, "mode": mode})
+                except Exception as exc:
+                    self._send_json(500, {"error": _sanitize_error(exc)})
+                return
+
+            if path == "/api/admin/settings":
+                if not self._require_admin():
+                    return
+                try:
+                    body = self._read_json_body()
+                    with _RUNTIME_LOCK:
+                        if body.get("resetProxy"):
+                            _RUNTIME_SETTINGS["proxy_override"] = None
+                        elif "proxyUrl" in body:
+                            val = str(body.get("proxyUrl") or "").strip()
+                            _RUNTIME_SETTINGS["proxy_override"] = val
+                        if "cacheTtlSeconds" in body:
+                            ttl = max(30, min(int(body["cacheTtlSeconds"]), 86400))
+                            _RUNTIME_SETTINGS["cache_ttl_seconds"] = ttl
+                        if "relatedSearchEnabled" in body:
+                            _RUNTIME_SETTINGS["related_search_enabled"] = bool(body["relatedSearchEnabled"])
+                    # Reset thread-local session so new proxy takes effect immediately
+                    _THREAD_LOCAL.session = None
+                    cur_proxy = _load_proxy()
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "proxyMasked": _mask_proxy(cur_proxy),
+                            "proxyConfigured": bool(cur_proxy),
+                            "cacheTtlSeconds": int(_RUNTIME_SETTINGS["cache_ttl_seconds"]),
+                            "relatedSearchEnabled": bool(_RUNTIME_SETTINGS["related_search_enabled"]),
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"error": _sanitize_error(exc)})
+                return
+
+            if path == "/api/admin/diagnostics":
+                if not self._require_admin():
+                    return
+                checks: list[dict[str, Any]] = []
+                t0 = time.monotonic()
+                try:
+                    keys = store.list_keys(limit=1)
+                    checks.append({
+                        "name": f"Database ({store.backend_name})",
+                        "ok": True,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "detail": f"Connected ({len(keys)} sample row ok)",
+                    })
+                except Exception as exc:
+                    checks.append({
+                        "name": f"Database ({store.backend_name})",
+                        "ok": False,
+                        "ms": int((time.monotonic() - t0) * 1000),
+                        "detail": _sanitize_error(exc),
+                    })
+                t1 = time.monotonic()
+                try:
+                    with _CACHE_LOCK:
+                        _CACHE.pop("lol", None)
+                    probe = lookup_cashtag("lol", proxy=_load_proxy())
+                    checks.append({
+                        "name": "Live Cash App Lookup ($lol)",
+                        "ok": bool(probe.get("exists")),
+                        "ms": int((time.monotonic() - t1) * 1000),
+                        "detail": f"{probe.get('display_name') or 'Not found'} (pfp={'yes' if probe.get('pfp_url') else 'no'})",
+                    })
+                except Exception as exc:
+                    checks.append({
+                        "name": "Live Cash App Lookup ($lol)",
+                        "ok": False,
+                        "ms": int((time.monotonic() - t1) * 1000),
+                        "detail": _sanitize_error(exc),
+                    })
+                self._send_json(
+                    200,
+                    {
+                        "ok": all(c["ok"] for c in checks),
+                        "proxyMasked": _mask_proxy(_load_proxy()),
+                        "checks": checks,
+                    },
+                )
+                return
+
             self._send_json(404, {"error": "Not found"})
 
         def do_PATCH(self) -> None:
@@ -682,6 +949,29 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
+
+            profile_prefix = "/api/admin/profiles/"
+            if path.startswith(profile_prefix) and len(path) > len(profile_prefix):
+                if not self._require_admin():
+                    return
+                tag_key = unquote(path[len(profile_prefix):]).strip("/").lstrip("$@").lower()
+                try:
+                    store.delete_profile(tag_key)
+                    with _CACHE_LOCK:
+                        _CACHE.pop(tag_key, None)
+                    self._send_json(200, {"deleted": True, "cashtag": tag_key})
+                except Exception as exc:
+                    self._send_json(500, {"error": _sanitize_error(exc)})
+                return
+
+            if path == "/api/admin/errors":
+                if not self._require_admin():
+                    return
+                with _ERROR_LOCK:
+                    _ERROR_LOG.clear()
+                self._send_json(200, {"cleared": True})
+                return
+
             self._send_json(404, {"error": "Not found"})
 
         def log_message(self, format: str, *args: Any) -> None:

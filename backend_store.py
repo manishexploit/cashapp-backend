@@ -504,6 +504,30 @@ class SupabaseStore:
         except Exception:
             return []
 
+    def list_profiles(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        clean = (query or "").strip().lstrip("$@").lower()
+        params: dict[str, str] = {
+            "select": "cashtag,formatted_cashtag,display_name,avatar_url,accent_color,is_verified,is_business,exists_flag,updated_at",
+            "order": "updated_at.desc",
+            "limit": str(max(1, min(limit, 100))),
+        }
+        if clean:
+            params["or"] = f"(cashtag.ilike.*{clean}*,display_name.ilike.*{clean}*)"
+        rows = self._request("GET", "cashtag_profiles", params=params)
+        return rows if isinstance(rows, list) else []
+
+    def delete_profile(self, clean_tag: str) -> bool:
+        key = (clean_tag or "").strip().lstrip("$@").lower()
+        if not key:
+            return False
+        self._request(
+            "DELETE",
+            "cashtag_profiles",
+            params={"cashtag": f"eq.{key}"},
+            prefer="return=minimal",
+        )
+        return True
+
     def upsert_profile(self, clean_tag: str, result: dict[str, Any]) -> None:
         raw_profile = result.get("raw_profile")
         avatar_obj = raw_profile.get("avatar") if isinstance(raw_profile, dict) else None
@@ -864,6 +888,42 @@ class SQLiteStore:
                 }
             )
         return out
+
+    def list_profiles(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
+        clean = (query or "").strip().lstrip("$@").lower()
+        lim = max(1, min(limit, 100))
+        with self._lock, self._connect() as conn:
+            if clean:
+                like = f"%{clean}%"
+                rows = conn.execute(
+                    """
+                    SELECT cashtag, formatted_cashtag, display_name, avatar_url, accent_color,
+                           is_verified, is_business, exists_flag, updated_at
+                    FROM cashtag_profiles
+                    WHERE lower(cashtag) LIKE ? OR lower(coalesce(display_name, '')) LIKE ?
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (like, like, lim),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT cashtag, formatted_cashtag, display_name, avatar_url, accent_color,
+                           is_verified, is_business, exists_flag, updated_at
+                    FROM cashtag_profiles
+                    ORDER BY updated_at DESC LIMIT ?
+                    """,
+                    (lim,),
+                ).fetchall()
+        return [dict(r) for r in rows]
+
+    def delete_profile(self, clean_tag: str) -> bool:
+        key = (clean_tag or "").strip().lstrip("$@").lower()
+        if not key:
+            return False
+        with self._lock, self._connect() as conn:
+            cur = conn.execute("DELETE FROM cashtag_profiles WHERE cashtag = ?", (key,))
+            return cur.rowcount > 0
 
     def upsert_profile(self, clean_tag: str, result: dict[str, Any]) -> None:
         raw_profile = result.get("raw_profile")
