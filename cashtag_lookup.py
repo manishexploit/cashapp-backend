@@ -134,7 +134,7 @@ def lookup_cashtag(username: str, proxy: Optional[str] = DEFAULT_PROXY) -> dict[
     now = time.monotonic()
     with _CACHE_LOCK:
         cached = _CACHE.get(cache_key)
-        if cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
+        if cached and (now - cached[0]) < _get_cache_ttl():
             return cached[1]
 
     url = f"https://cash.app/${clean_tag}"
@@ -398,9 +398,17 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
 
         def _require_admin(self) -> bool:
             ip = self._client_ip()
-            if not _check_rate_limit(f"admin_fail:{ip}", max_requests=20, window_seconds=60.0):
+            if not _check_rate_limit(f"admin_req:{ip}", max_requests=120, window_seconds=60.0):
                 self._send_json(429, {"error": "Too many admin requests. Please wait a minute."})
                 return False
+            # Strict brute-force check: block IPs with >= 8 failed logins in 5 minutes
+            now_m = time.monotonic()
+            with _RATE_LOCK:
+                fails = [t for t in _RATE_BUCKETS.get(f"admin_bad:{ip}", []) if t > now_m - 300.0]
+                _RATE_BUCKETS[f"admin_bad:{ip}"] = fails
+                if len(fails) >= 8:
+                    self._send_json(429, {"error": "Too many failed admin attempts. Locked for 5 minutes."})
+                    return False
             expected = get_admin_secret()
             provided = (self.headers.get("X-Admin-Secret") or "").strip()
             if not provided:
@@ -408,6 +416,8 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                 if auth_hdr.lower().startswith("bearer "):
                     provided = auth_hdr[7:].strip()
             if not provided or not hmac.compare_digest(provided, expected):
+                with _RATE_LOCK:
+                    _RATE_BUCKETS.setdefault(f"admin_bad:{ip}", []).append(now_m)
                 self._send_json(401, {"error": "Unauthorized: invalid admin secret."})
                 return False
             return True
@@ -420,31 +430,12 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
             path = parsed.path
 
             if path == "/health":
-                cur_proxy = _load_proxy()
-                with _CACHE_LOCK:
-                    cache_total = len(_CACHE)
-                    cache_found = sum(1 for _, (_, item) in _CACHE.items() if item.get("exists"))
-                with _ERROR_LOCK:
-                    err_count = len(_ERROR_LOG)
-                with _RUNTIME_LOCK:
-                    ttl_sec = int(_RUNTIME_SETTINGS.get("cache_ttl_seconds") or 300)
-                    rel_enabled = bool(_RUNTIME_SETTINGS.get("related_search_enabled", True))
-                    has_override = _RUNTIME_SETTINGS.get("proxy_override") is not None
+                # Keep public /health minimal (no internal proxy host or error count disclosure)
                 self._send_json(
                     200,
                     {
                         "ok": True,
-                        "curl_cffi": USE_CURL_CFFI,
-                        "proxy_configured": bool(cur_proxy),
-                        "proxy_masked": _mask_proxy(cur_proxy),
-                        "proxy_overridden": has_override,
                         "storage_backend": store.backend_name,
-                        "cache_total": cache_total,
-                        "cache_found": cache_found,
-                        "cache_ttl_seconds": ttl_sec,
-                        "related_search_enabled": rel_enabled,
-                        "error_count": err_count,
-                        "uptime_seconds": int(time.time() - _SERVER_START_TIME),
                     },
                 )
                 return
@@ -473,16 +464,27 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                 if not self._require_admin():
                     return
                 cur_proxy = _load_proxy()
+                with _CACHE_LOCK:
+                    cache_total = len(_CACHE)
+                    cache_found = sum(1 for _, (_, item) in _CACHE.items() if item.get("exists"))
+                with _ERROR_LOCK:
+                    err_count = len(_ERROR_LOG)
                 with _RUNTIME_LOCK:
                     snap = dict(_RUNTIME_SETTINGS)
                 self._send_json(
                     200,
                     {
+                        "storageBackend": store.backend_name,
+                        "curlCffi": USE_CURL_CFFI,
                         "proxyMasked": _mask_proxy(cur_proxy),
                         "proxyConfigured": bool(cur_proxy),
                         "proxyOverridden": snap.get("proxy_override") is not None,
+                        "cacheTotal": cache_total,
+                        "cacheFound": cache_found,
                         "cacheTtlSeconds": int(snap.get("cache_ttl_seconds") or 300),
                         "relatedSearchEnabled": bool(snap.get("related_search_enabled", True)),
+                        "errorCount": err_count,
+                        "uptimeSeconds": int(time.time() - _SERVER_START_TIME),
                     },
                 )
                 return
@@ -534,9 +536,10 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                 # 1. Instant matching profiles from in-memory cache (0ms)
                 q_lower = clean_q.lower()
                 now_m = time.monotonic()
+                ttl_now = _get_cache_ttl()
                 with _CACHE_LOCK:
                     for ck, (ts, item) in list(_CACHE.items()):
-                        if (now_m - ts) >= _CACHE_TTL_SECONDS or not item.get("exists"):
+                        if (now_m - ts) >= ttl_now or not item.get("exists"):
                             continue
                         dn = str(item.get("display_name") or "").lower()
                         if q_lower in ck or q_lower in dn:
@@ -564,7 +567,7 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                         # Skip tags recently known not to exist in memory cache
                         with _CACHE_LOCK:
                             hit = _CACHE.get(cl)
-                            if hit and (now_m - hit[0]) < _CACHE_TTL_SECONDS:
+                            if hit and (now_m - hit[0]) < ttl_now:
                                 continue
                         live_candidates.append(cand)
 
@@ -652,7 +655,7 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                     cache_key = clean_tag.lower()
                     with _CACHE_LOCK:
                         mem_hit = _CACHE.get(cache_key)
-                        mem_result = mem_hit[1] if mem_hit and (time.monotonic() - mem_hit[0]) < _CACHE_TTL_SECONDS else None
+                        mem_result = mem_hit[1] if mem_hit and (time.monotonic() - mem_hit[0]) < _get_cache_ttl() else None
 
                     if mem_result is not None:
                         result = mem_result
@@ -774,9 +777,14 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                     if not _CASHTAG_RE.match(raw_tag):
                         self._send_json(400, {"error": "Invalid cashtag (letters, numbers, underscore only)."})
                         return
-                    display_name = str(body.get("displayName") or "").strip() or f"${raw_tag}"
-                    pfp_url = str(body.get("pfpUrl") or "").strip() or None
-                    accent = str(body.get("accentColor") or "#00E013").strip() or "#00E013"
+                    display_name = str(body.get("displayName") or "").strip()[:80] or f"${raw_tag}"
+                    pfp_url = str(body.get("pfpUrl") or "").strip()[:500] or None
+                    if pfp_url and not re.match(r"^https?://", pfp_url, re.IGNORECASE):
+                        self._send_json(400, {"error": "Profile Photo URL must start with https:// or http://"})
+                        return
+                    accent = str(body.get("accentColor") or "#00E013").strip()
+                    if not re.match(r"^#[0-9a-fA-F]{6}$", accent):
+                        accent = "#00E013"
                     is_verified = bool(body.get("isVerified", False))
                     is_business = bool(body.get("isBusiness", False))
                     formatted_tag = f"${raw_tag}"
@@ -837,6 +845,9 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                             _RUNTIME_SETTINGS["proxy_override"] = None
                         elif "proxyUrl" in body:
                             val = str(body.get("proxyUrl") or "").strip()
+                            if val and not re.match(r"^(https?|socks5h?)://", val, re.IGNORECASE):
+                                self._send_json(400, {"error": "Proxy URL must start with http://, https://, or socks5://"})
+                                return
                             _RUNTIME_SETTINGS["proxy_override"] = val
                         if "cacheTtlSeconds" in body:
                             ttl = max(30, min(int(body["cacheTtlSeconds"]), 86400))

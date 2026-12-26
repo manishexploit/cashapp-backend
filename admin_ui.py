@@ -368,6 +368,7 @@ ADMIN_DASHBOARD_HTML = r"""<!doctype html>
 <script>
 let adminSecret = sessionStorage.getItem('cashapp_admin_secret') || '';
 let allKeysCache = [];
+let profilesMap = {};
 
 function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -467,8 +468,7 @@ function renderKeys() {
 }
 
 async function refreshAll() {
-  const [health, keysRes, histRes, errRes, setRes] = await Promise.all([
-    fetch('/health').then(r => r.json()),
+  const [keysRes, histRes, errRes, setRes] = await Promise.all([
     api('/api/admin/keys'),
     api('/api/admin/history'),
     api('/api/admin/errors'),
@@ -476,14 +476,14 @@ async function refreshAll() {
   ]);
 
   document.getElementById('stBackend').textContent =
-    health.storage_backend === 'supabase_postgres' ? 'Supabase PG' : 'Local SQLite';
-  document.getElementById('stProxy').innerHTML = health.proxy_configured
+    setRes.storageBackend === 'supabase_postgres' ? 'Supabase PG' : 'Local SQLite';
+  document.getElementById('stProxy').innerHTML = setRes.proxyConfigured
     ? `<span style="color:var(--green)">Active</span>`
     : `<span style="color:var(--amber)">Direct (No Proxy)</span>`;
-  document.getElementById('stCache').textContent = `${health.cache_found || 0} / ${health.cache_total || 0}`;
-  document.getElementById('stRelated').textContent = health.related_search_enabled ? 'ON' : 'OFF';
+  document.getElementById('stCache').textContent = `${setRes.cacheFound || 0} / ${setRes.cacheTotal || 0}`;
+  document.getElementById('stRelated').textContent = setRes.relatedSearchEnabled ? 'ON' : 'OFF';
   document.getElementById('stErrors').textContent = String((errRes.errors || []).length);
-  document.getElementById('stUptime').textContent = fmtUptime(health.uptime_seconds);
+  document.getElementById('stUptime').textContent = fmtUptime(setRes.uptimeSeconds);
 
   document.getElementById('activeProxyLabel').textContent =
     `${setRes.proxyMasked || 'None'}${setRes.proxyOverridden ? ' (Admin Override)' : ' (Env Default)'}`;
@@ -603,6 +603,8 @@ async function loadProfiles() {
   try {
     const res = await api('/api/admin/profiles?q=' + encodeURIComponent(q) + '&limit=60');
     const list = res.profiles || [];
+    profilesMap = {};
+    list.forEach(p => { profilesMap[p.cashtag] = p; });
     document.getElementById('profCount').textContent = list.length;
     document.getElementById('profilesBody').innerHTML = list.length === 0
       ? '<tr><td colspan="5" style="color:var(--muted);text-align:center;padding:24px;">No cached profiles found.</td></tr>'
@@ -619,7 +621,7 @@ async function loadProfiles() {
           <td>
             <div class="row-actions">
               <button class="btn-blue btn-sm" onclick="runTestLookup('${esc(p.cashtag)}')">Refresh Live</button>
-              <button class="btn-ghost btn-sm" onclick="prefillEditProfile('${esc(p.cashtag)}','${esc(p.display_name || '')}','${esc(p.avatar_url || '')}','${esc(p.accent_color || '#00E013')}')">Edit</button>
+              <button class="btn-ghost btn-sm" onclick="prefillEditProfile('${esc(p.cashtag)}')">Edit</button>
               <button class="btn-danger btn-sm" onclick="deleteProfile('${esc(p.cashtag)}')">Delete</button>
             </div>
           </td>
@@ -629,11 +631,14 @@ async function loadProfiles() {
   }
 }
 
-function prefillEditProfile(tag, name, pfp, color) {
-  document.getElementById('pTag').value = tag;
-  document.getElementById('pName').value = name;
-  document.getElementById('pPfp').value = pfp;
-  document.getElementById('pColor').value = color || '#00E013';
+function prefillEditProfile(tag) {
+  const p = profilesMap[tag] || {};
+  document.getElementById('pTag').value = tag || '';
+  document.getElementById('pName').value = p.display_name || '';
+  document.getElementById('pPfp').value = p.avatar_url || '';
+  document.getElementById('pColor').value = p.accent_color || '#00E013';
+  document.getElementById('pVerified').checked = !!p.is_verified;
+  document.getElementById('pBusiness').checked = !!p.is_business;
   window.scrollTo({ top: 0, behavior: 'smooth' });
 }
 

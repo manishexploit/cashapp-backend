@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import secrets
 import sqlite3
 import threading
@@ -505,7 +506,7 @@ class SupabaseStore:
             return []
 
     def list_profiles(self, query: str = "", limit: int = 50) -> list[dict[str, Any]]:
-        clean = (query or "").strip().lstrip("$@").lower()
+        clean = re.sub(r"[^a-zA-Z0-9_ -]", "", (query or "").strip().lstrip("$@")).lower()[:40]
         params: dict[str, str] = {
             "select": "cashtag,formatted_cashtag,display_name,avatar_url,accent_color,is_verified,is_business,exists_flag,updated_at",
             "order": "updated_at.desc",
