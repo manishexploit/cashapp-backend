@@ -1,3 +1,4 @@
+import concurrent.futures
 import hmac
 import json
 import os
@@ -444,30 +445,86 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                         if q_lower in ck or q_lower in dn:
                             _add(item)
 
-                # 2. Exact live lookup for clean_q if valid cashtag format and not already found
-                if _CASHTAG_RE.match(clean_q) and q_lower not in seen_tags:
+                # 2. Build fast parallel candidates: exact tag + high-hit related variants + Supabase cache
+                proxy_val = _load_proxy()
+                live_candidates: list[str] = []
+                if _CASHTAG_RE.match(clean_q):
+                    raw_variants = [clean_q]
+                    if len(clean_q) >= 2:
+                        suffixes = ("1", "2", "3", "7", "01", "99", "23", "x")
+                        for suf in suffixes:
+                            cand = f"{clean_q}{suf}"
+                            if _CASHTAG_RE.match(cand):
+                                raw_variants.append(cand)
+                        if len(clean_q) <= 16 and not q_lower.startswith("the"):
+                            raw_variants.append(f"the{clean_q}")
+                    for cand in raw_variants:
+                        cl = cand.lower()
+                        if cl in seen_tags:
+                            continue
+                        # Skip tags recently known not to exist in memory cache
+                        with _CACHE_LOCK:
+                            hit = _CACHE.get(cl)
+                            if hit and (now_m - hit[0]) < _CACHE_TTL_SECONDS:
+                                continue
+                        live_candidates.append(cand)
+
+                def _probe_one(tag_candidate: str) -> Optional[dict[str, Any]]:
                     try:
-                        exact = lookup_cashtag(clean_q, proxy=_load_proxy())
-                        if exact.get("exists"):
-                            # Put exact match first
-                            tag_key = str(exact.get("cashtag") or "").lstrip("$").lower()
-                            if tag_key and tag_key not in seen_tags:
-                                seen_tags.add(tag_key)
-                                results.insert(0, exact)
+                        res = lookup_cashtag(tag_candidate, proxy=proxy_val)
+                        if res.get("exists"):
                             threading.Thread(
                                 target=store.upsert_profile,
-                                args=(clean_q, exact),
+                                args=(tag_candidate, res),
                                 daemon=True,
                             ).start()
+                            return res
                     except Exception:
                         pass
+                    return None
 
-                # 3. Also pull relevant cached profiles from Supabase/SQLite (by name or cashtag)
-                if len(results) < 8:
-                    for row in store.search_profiles(clean_q, limit=8):
-                        _add(row)
+                def _search_db() -> list[dict[str, Any]]:
+                    try:
+                        return store.search_profiles(clean_q, limit=12)
+                    except Exception:
+                        return []
 
-                # Rank exact cashtag match first, then prefix matches
+                # Run DB search + exact + related live lookups simultaneously (strict 3.2s budget)
+                executor = concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(10, max(2, len(live_candidates) + 1))
+                )
+                try:
+                    db_future = executor.submit(_search_db)
+                    probe_futures = [executor.submit(_probe_one, c) for c in live_candidates[:9]]
+                    all_futures = [db_future, *probe_futures]
+                    try:
+                        for fut in concurrent.futures.as_completed(all_futures, timeout=3.2):
+                            try:
+                                val = fut.result()
+                                if fut is db_future and isinstance(val, list):
+                                    for row in val:
+                                        _add(row)
+                                elif isinstance(val, dict) and val.get("exists"):
+                                    _add(val)
+                            except Exception:
+                                pass
+                    except concurrent.futures.TimeoutError:
+                        # Collect any already-finished futures without waiting further
+                        for fut in all_futures:
+                            if fut.done():
+                                try:
+                                    val = fut.result()
+                                    if fut is db_future and isinstance(val, list):
+                                        for row in val:
+                                            _add(row)
+                                    elif isinstance(val, dict) and val.get("exists"):
+                                        _add(val)
+                                except Exception:
+                                    pass
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
+
+                # Rank exact cashtag match first, then prefix matches, then display-name matches
                 results.sort(
                     key=lambda r: (
                         0 if str(r.get("cashtag") or "").lstrip("$").lower() == q_lower else
@@ -475,7 +532,7 @@ def serve(host: str = "0.0.0.0", port: int = 8787) -> None:
                         2 if str(r.get("display_name") or "").lower().startswith(q_lower) else 3
                     )
                 )
-                self._send_json(200, {"results": results[:10]})
+                self._send_json(200, {"results": results[:12]})
                 return
 
             if path == "/lookup":
